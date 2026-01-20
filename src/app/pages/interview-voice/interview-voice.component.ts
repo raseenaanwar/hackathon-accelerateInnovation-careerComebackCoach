@@ -17,7 +17,9 @@ import { environment } from '@env/environment';
 export class InterviewVoiceComponent implements OnInit, OnDestroy {
     isConnected = signal<boolean>(false);
     connectionStatus = signal<'connecting' | 'connected' | 'offline' | 'missing_config'>('offline');
-    isListening = signal<boolean>(false);
+    // isListening = signal<boolean>(false); 
+    // Use the service's signal for source of truth
+    get isListening() { return this.elevenLabsService.isListening; }
     isSpeaking = signal<boolean>(false);
     audioLevel = signal<number>(0);
     duration = signal<number>(60); // 1 minute countdown
@@ -56,7 +58,11 @@ export class InterviewVoiceComponent implements OnInit, OnDestroy {
             }
 
             // CHECK DEMO MODE
-            if (this.storageService.isDemoMode()) {
+            const isConfigured = this.elevenLabsService.isConfigured;
+            const hasRealAgent = (environment as any).elevenLabsAgentID !== 'YOUR_AGENT_ID_HERE';
+            
+            // Allow real connection if configured, even if data is from Demo source
+            if (this.storageService.isDemoMode() && (!isConfigured || !hasRealAgent)) {
                 console.log('Voice Interview: Started in Demo Mode (Simulated)');
                 // Simulate connection delay
                 setTimeout(() => {
@@ -119,10 +125,11 @@ export class InterviewVoiceComponent implements OnInit, OnDestroy {
         }, 1000);
     }
 
-    toggleListening(): void {
-        if (!this.isConnected()) return;
-        this.isListening.set(!this.isListening());
-    }
+    // Manual toggle removed - Mic is now automatic upon connection
+    // toggleListening(): void {
+    //     if (!this.isConnected()) return;
+    //     this.isListening.set(!this.isListening());
+    // }
 
     endInterview(): void {
         if (this.durationInterval) {

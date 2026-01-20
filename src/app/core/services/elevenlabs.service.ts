@@ -11,10 +11,17 @@ export class ElevenLabsService {
     private http = inject(HttpClient);
     private platformId = inject(PLATFORM_ID);
     private isBrowser = isPlatformBrowser(this.platformId);
+    // Mic Stream State
+    // Mic Stream State
+    private mediaStream: MediaStream | null = null;
+    private inputAudioContext: AudioContext | null = null; // Renamed to avoid collision
+    private workletNode: AudioWorkletNode | null = null;
+    private source: MediaStreamAudioSourceNode | null = null;
     private socket: WebSocket | null = null;
 
     // Signals to track state
     public isConnected = signal(false);
+    public isListening = signal(false); // Used to show mic active state
     public isSpeaking = signal(false); // Tracks if Agent is speaking
 
     // API CONFIG - TODO: Move to environment variables for production
@@ -98,6 +105,36 @@ export class ElevenLabsService {
      * Connects to ElevenLabs Conversational AI (Agents) via WebSocket
      * This fulfills the hackathon requirement for "Voice-driven" interaction.
      */
+    /**
+     * Helper to get a signed URL for secure WebSocket connection
+     */
+    private async getSignedUrl(agentId: string): Promise<string> {
+        const apiKey = this.API_KEY || '';
+        const maskedKey = apiKey.substring(0, 4) + '...' + apiKey.substring(apiKey.length - 4);
+        console.log(`Getting Signed URL for Agent: ${agentId}, using Key: ${maskedKey}, Length: ${apiKey.length}`);
+
+        const response = await fetch(`https://api.elevenlabs.io/v1/convai/conversation/get_signed_url?agent_id=${agentId}`, {
+            method: 'GET',
+            headers: {
+                'xi-api-key': apiKey
+            }
+        });
+
+        if (!response.ok) {
+            console.error(`ElevenLabs Signed URL Failed: ${response.status} ${response.statusText}`);
+            try {
+                const errorBody = await response.text();
+                console.error('Error Body:', errorBody);
+            } catch (e) {
+                console.error('Could not read error body');
+            }
+            throw new Error('Failed to obtain signed URL. Check API Key.');
+        }
+        
+        const data = await response.json();
+        return data.signed_url;
+    }
+
     async startConversation(agentId: string, dynamicVariables?: Record<string, string>): Promise<void> {
         if (!this.isBrowser) return;
 
@@ -115,56 +152,63 @@ export class ElevenLabsService {
             return Promise.resolve();
         }
 
-        return new Promise((resolve, reject) => {
-            try {
-                // Determine WebSocket URL
-                // Note: ElevenLabs ConvAI WebSocket endpoint
-                let url = `wss://api.elevenlabs.io/v1/convai/conversation?agent_id=${agentId}`;
+        try {
+            // 1. Get Signed URL
+            const signedUrl = await this.getSignedUrl(agentId);
+            
+            // 2. Prepare WebSocket URL with dynamic variables
+            const wsUrl = new URL(signedUrl);
+            if (dynamicVariables) {
+                Object.entries(dynamicVariables).forEach(([key, value]) => {
+                    wsUrl.searchParams.append(key, value);
+                });
+            }
+            // Enable client events for debugging
+            wsUrl.searchParams.append('enable_logging', 'true');
 
-                // Append dynamic variables as query parameters
-                // Note: Ensure variables are defined in the Agent's configuration dashboard if required
-                if (dynamicVariables) {
-                    const params = new URLSearchParams();
-                    Object.keys(dynamicVariables).forEach(key => {
-                        params.append(key, dynamicVariables[key]);
-                    });
-                    const paramString = params.toString();
-                    if (paramString) {
-                        url += `&${paramString}`;
-                    }
-                }
+            return new Promise((resolve, reject) => {
+                this.socket = new WebSocket(wsUrl.toString());
 
-                this.socket = new WebSocket(url);
-
-                this.socket.onopen = () => {
+                this.socket.onopen = async () => {
                     console.log('Connected to ElevenLabs ConvAI');
                     this.isConnected.set(true);
+                    
+                    // START MICROPHONE IMMEDIATELY
+                    await this.startMicrophone();
+                    
+                    // FORCE AGENT TO SPEAK FIRST
+                    // This verifies if output audio works, independent of input.
+                    this.sendTextMessage("Hello, I am ready for the interview.");
+
                     resolve();
                 };
 
-                this.socket.onmessage = (event) => {
+                this.socket.onmessage = (event: MessageEvent) => {
                     const message = JSON.parse(event.data);
+                    // console.log('ElevenLabs Message:', message.type); // Debug log
                     this.handleSocketMessage(message);
                 };
 
-                this.socket.onerror = (error) => {
+                this.socket.onerror = (error: Event) => {
                     console.error('ElevenLabs WebSocket Error:', error);
-                    // Only reject if we haven't connected yet
                     if (!this.isConnected()) {
                         reject(error);
                     }
                 };
 
-                this.socket.onclose = (event) => {
+                this.socket.onclose = (event: CloseEvent) => {
                     console.log('ElevenLabs Connection Closed', event.code, event.reason);
+                    this.stopMicrophone(); // Ensure mic is killed
                     this.isConnected.set(false);
                     this.isSpeaking.set(false);
+                    this.isListening.set(false);
                 };
+            });
 
-            } catch (error) {
-                reject(error);
-            }
-        });
+        } catch (error) {
+            console.error('Connection Setup Error:', error);
+            throw error;
+        }
     }
 
     /**
@@ -180,73 +224,227 @@ export class ElevenLabsService {
     }
 
     /**
+     * Send text message to the Agent (e.g. to force a turn or greet)
+     */
+    sendTextMessage(text: string): void {
+        if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+            this.socket.send(JSON.stringify({
+                text: text
+            }));
+        }
+    }
+
+
+    /**
      * Ends the conversation
      */
     endConversation(): void {
+        this.stopMicrophone();
         if (this.socket) {
             this.socket.close();
             this.socket = null;
         }
         this.isConnected.set(false);
         this.isSpeaking.set(false);
+        this.isListening.set(false);
+    }
+
+    /**
+     * CAPTURE MICROPHONE AUDIO
+     * Resamples to 16kHz mono and streams base64 to WebSocket
+     * Uses AudioWorklet for performance and to avoid Deprecation warnings of ScriptProcessor
+     */
+    private async startMicrophone() {
+        if (!this.isBrowser) return;
+        try {
+            this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            this.isListening.set(true);
+
+            // Initialize Audio Context for resampling
+            const AudioCtor = window.AudioContext || (window as any).webkitAudioContext;
+            this.inputAudioContext = new AudioCtor({ sampleRate: 16000 }); // Downsample to 16kHz for ElevenLabs
+            
+            this.source = this.inputAudioContext.createMediaStreamSource(this.mediaStream);
+            
+            // WORKLET CODE: Buffers ~256ms of audio (4096 samples at 16kHz)
+            const workletCode = `
+                class MicProcessor extends AudioWorkletProcessor {
+                    constructor() {
+                        super();
+                        this.bufferSize = 4096;
+                        this.buffer = new Float32Array(this.bufferSize);
+                        this.bytesWritten = 0;
+                    }
+                    process(inputs) {
+                        const input = inputs[0];
+                        if (input && input.length > 0) {
+                            const inputChannel = input[0];
+                            let inputIndex = 0;
+                            while (inputIndex < inputChannel.length) {
+                                const spaceRemaining = this.bufferSize - this.bytesWritten;
+                                const copyAmount = Math.min(spaceRemaining, inputChannel.length - inputIndex);
+                                this.buffer.set(inputChannel.subarray(inputIndex, inputIndex + copyAmount), this.bytesWritten);
+                                this.bytesWritten += copyAmount;
+                                inputIndex += copyAmount;
+                                if (this.bytesWritten >= this.bufferSize) {
+                                    this.port.postMessage(this.buffer.slice());
+                                    this.bytesWritten = 0;
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                }
+                registerProcessor('mic-processor', MicProcessor);
+            `;
+
+            const blob = new Blob([workletCode], { type: 'application/javascript' });
+            const workletUrl = URL.createObjectURL(blob);
+
+            try {
+                await this.inputAudioContext.audioWorklet.addModule(workletUrl);
+                
+                this.workletNode = new AudioWorkletNode(this.inputAudioContext, 'mic-processor');
+                
+                this.workletNode.port.onmessage = (event) => {
+                    if (!this.isConnected()) return;
+                    const inputData: Float32Array = event.data;
+                    const pcmData = this.floatTo16BitPCM(inputData);
+                    const base64Audio = this.arrayBufferToBase64(pcmData);
+                    this.sendAudioChunk(base64Audio);
+                };
+
+                this.source.connect(this.workletNode);
+                this.workletNode.connect(this.inputAudioContext.destination);
+
+            } catch (workletError) {
+                console.error('AudioWorklet setup failed', workletError);
+                // Fallback or cleanup could happen here
+            }
+
+        } catch (err) {
+            console.error('Microphone Error:', err);
+            this.isListening.set(false);
+        }
+    }
+
+    private stopMicrophone() {
+        if (this.mediaStream) {
+            this.mediaStream.getTracks().forEach(track => track.stop());
+            this.mediaStream = null;
+        }
+        if (this.workletNode) {
+            this.workletNode.disconnect();
+            this.workletNode = null;
+        }
+        if (this.source) {
+            this.source.disconnect();
+            this.source = null;
+        }
+        if (this.inputAudioContext) {
+            this.inputAudioContext.close();
+            this.inputAudioContext = null;
+        }
+        this.isListening.set(false);
+    }
+
+    // Helper: Float32Array to Int16Array
+    private floatTo16BitPCM(input: Float32Array): ArrayBuffer {
+        const output = new DataView(new ArrayBuffer(input.length * 2));
+        for (let i = 0; i < input.length; i++) {
+            let s = Math.max(-1, Math.min(1, input[i]));
+            // s = s < 0 ? s * 0x8000 : s * 0x7FFF;
+            s = s < 0 ? s * 32768 : s * 32767;
+            output.setInt16(i * 2, s, true); // Little endian
+        }
+        return output.buffer;
+    }
+
+    // Helper: ArrayBuffer to Base64
+    private arrayBufferToBase64(buffer: ArrayBuffer): string {
+        let binary = '';
+        const bytes = new Uint8Array(buffer);
+        const len = bytes.byteLength;
+        for (let i = 0; i < len; i++) {
+            binary += String.fromCharCode(bytes[i]);
+        }
+        return window.btoa(binary);
     }
 
     private handleSocketMessage(message: any): void {
         // Handle various event types from ElevenLabs ConvAI
         // Documentation: https://elevenlabs.io/docs/conversational-ai/websocket
+        console.log('[ElevenLabs] Received Event:', message.type);
 
         switch (message.type) {
             case 'agent_response':
                 // Received audio chunk from agent
                 if (message.audio_event?.audio_base_64) {
+                    console.log('[ElevenLabs] Received Audio Chunk, length:', message.audio_event.audio_base_64.length);
                     this.playAudioChunk(message.audio_event.audio_base_64);
+                } else {
+                    console.warn('[ElevenLabs] agent_response received but NO audio_base_64 found.');
                 }
                 break;
 
             case 'agent_start_talking':
+                console.log('[ElevenLabs] Agent Started Talking');
                 this.isSpeaking.set(true);
                 break;
 
             case 'agent_stop_talking':
+                console.log('[ElevenLabs] Agent Stopped Talking');
                 this.isSpeaking.set(false);
                 break;
 
             case 'im_alive':
                 // Keepalive / ping
+                // console.log('[ElevenLabs] Keepalive (im_alive)');
                 break;
+                
+            case 'client_tool_call': 
+                 console.log('[ElevenLabs] Tool Call:', message);
+                 break;
 
             default:
-                // console.log('Unknown event:', message);
+                console.log('[ElevenLabs] Unhandled event:', message);
                 break;
         }
     }
 
     // Simple audio queue to play chunks smoothly
-    private audioQueue: string[] = [];
-    private isPlaying = false;
     private audioContext: AudioContext | null = null;
 
     private async playAudioChunk(base64Audio: string) {
         if (!this.isBrowser) return;
 
-        if (!this.audioContext) {
-            const AudioCtor = window.AudioContext || (window as any).webkitAudioContext;
-            if (AudioCtor) {
-                this.audioContext = new AudioCtor();
+        try {
+            if (!this.audioContext) {
+                const AudioCtor = window.AudioContext || (window as any).webkitAudioContext;
+                if (AudioCtor) {
+                    this.audioContext = new AudioCtor();
+                }
             }
-        }
-        if (!this.audioContext) return;
+            if (!this.audioContext) return;
 
-        // Decode audio
-        const audioData = atob(base64Audio);
-        const arrayBuffer = new ArrayBuffer(audioData.length);
-        const view = new Uint8Array(arrayBuffer);
-        for (let i = 0; i < audioData.length; i++) {
-            view[i] = audioData.charCodeAt(i);
-        }
+            // Auto-resume if suspended (browser autoplay policy)
+            if (this.audioContext.state === 'suspended') {
+                await this.audioContext.resume();
+            }
 
-        const audioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
-        this.playBuffer(audioBuffer);
+            // Decode audio
+            const audioData = atob(base64Audio);
+            const arrayBuffer = new ArrayBuffer(audioData.length);
+            const view = new Uint8Array(arrayBuffer);
+            for (let i = 0; i < audioData.length; i++) {
+                view[i] = audioData.charCodeAt(i);
+            }
+
+            const audioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
+            this.playBuffer(audioBuffer);
+        } catch (err) {
+            console.error('Error playing audio chunk:', err);
+        }
     }
 
     private playBuffer(buffer: AudioBuffer) {
